@@ -1,0 +1,221 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>Marathon Distance – Point-to-Point (Exact)</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <link rel="stylesheet" href="https://unpkg.com/leaflet/dist/leaflet.css" />
+  <style>
+    :root { --pad: 12px; }
+    body { font-family: system-ui, Arial, sans-serif; margin: 0; padding: var(--pad); }
+    header { display: grid; gap: 8px; }
+    .controls { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+    label { font-weight: 600; }
+    select, button { padding: 6px 10px; }
+    #map { height: 80vh; width: 100%; margin-top: 10px; border: 1px solid #ccc; border-radius: 8px; }
+    .note { font-size: 12px; color: #555; }
+    .status { font-size: 13px; color: #222; margin-top: 4px; }
+    .muted { color: #777; }
+    .error { color: #b00020; }
+    .ok { color: #0a7f00; }
+  </style>
+</head>
+<body>
+  <header>
+    <h1 style="margin:0">Marathon Distance – Point-to-Point (Exact)</h1>
+    <div class="controls">
+      <label for="distance">Distance</label>
+      <select id="distance">
+        <option value="42195" selected>Full Marathon (42.195 km)</option>
+        <option value="21097">Half Marathon (21.097 km)</option>
+      </select>
+
+      <label for="direction">Direction</label>
+      <select id="direction" title="Initial bearing bias">
+        <option value="0">North</option>
+        <option value="45">NE</option>
+        <option value="90">East</option>
+        <option value="135">SE</option>
+        <option value="180">South</option>
+        <option value="225">SW</option>
+        <option value="270">West</option>
+        <option value="315">NW</option>
+      </select>
+
+      <button id="goBtn">Generate Exact Route</button>
+    </div>
+    <div class="note">
+      Tip: Use over <b>HTTPS</b> (e.g., GitHub Pages / Replit). Geolocation may be blocked on <code>file://</code>.
+    </div>
+    <div id="status" class="status muted">Ready.</div>
+  </header>
+
+  <div id="map"></div>
+
+  <script src="https://unpkg.com/leaflet/dist/leaflet.js"></script>
+  <script>
+    // ======= CONFIG =======
+    const apiKey = eyJvcmciOiI1YjNjZTM1OTc4NTExMTAwMDFjZjYyNDgiLCJpZCI6IjBhZDQ4NmQ0NDgwODQyNGM4YjM1ZWVlYWVlZDcyZjgxIiwiaCI6Im11cm11cjY0In0=; // <-- put your ORS key here
+    const TILE_URL = "https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png";
+    const DEFAULT_VIEW = [-37.8136, 144.9631]; // Melbourne CBD if geolocation fails
+    const TOLERANCE_M = 25;   // target accuracy (meters). Tighten to 10 if you like.
+    const MAX_ITERS   = 11;   // binary search iterations (more = closer, more API calls)
+    const LOG = (...a) => console.log("[MARATHON]", ...a);
+    const statusEl = document.getElementById("status");
+    const setStatus = (msg, cls="muted") => { statusEl.className = "status " + cls; statusEl.textContent = msg; };
+
+    // ======= MAP =======
+    const map = L.map('map');
+    L.tileLayer(TILE_URL, { attribution: '© OpenStreetMap contributors' })
+      .on('tileerror', e => console.error('[Tiles] Error:', e))
+      .addTo(map);
+    map.setView(DEFAULT_VIEW, 13);
+
+    // Geolocation (nice-to-have)
+    if ('geolocation' in navigator) {
+      navigator.geolocation.getCurrentPosition(
+        (pos) => {
+          const { latitude, longitude } = pos.coords;
+          LOG("Geolocation:", latitude, longitude);
+          map.setView([latitude, longitude], 13);
+          L.marker([latitude, longitude]).addTo(map).bindPopup("Start here").openPopup();
+        },
+        (err) => {
+          console.warn("[Geo] Error:", err.message);
+        },
+        { enableHighAccuracy: true, timeout: 8000, maximumAge: 0 }
+      );
+    }
+
+    // ======= GEODESIC HELPER =======
+    function destPoint(lat, lon, meters, bearingDeg) {
+      const R = 6371e3; // meters
+      const δ = meters / R;
+      const θ = bearingDeg * Math.PI / 180;
+      const φ1 = lat * Math.PI / 180;
+      const λ1 = lon * Math.PI / 180;
+
+      const sinφ2 = Math.sin(φ1) * Math.cos(δ) + Math.cos(φ1) * Math.sin(δ) * Math.cos(θ);
+      const φ2 = Math.asin(sinφ2);
+      const y = Math.sin(θ) * Math.sin(δ) * Math.cos(φ1);
+      const x = Math.cos(δ) - Math.sin(φ1) * Math.sin(φ2);
+      const λ2 = λ1 + Math.atan2(y, x);
+
+      const lat2 = φ2 * 180 / Math.PI;
+      const lon2 = ((λ2 * 180 / Math.PI + 540) % 360) - 180; // normalize
+      return [lat2, lon2];
+    }
+
+    // ======= ORS CALLS =======
+    async function orsRoute(startLonLat, endLonLat) {
+      const url = "https://api.openrouteservice.org/v2/directions/foot-walking/geojson";
+      const body = { coordinates: [startLonLat, endLonLat] };
+      const res = await fetch(url, {
+        method: "POST",
+        headers: { "Authorization": apiKey, "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      if (!res.ok) {
+        const text = await res.text();
+        throw new Error(`[ORS] ${res.status} ${res.statusText}: ${text}`);
+      }
+      return res.json();
+    }
+    const geojsonMeters = (gj) => gj?.features?.[0]?.properties?.summary?.distance ?? 0;
+
+    // ======= BINARY SEARCH FOR EXACT P2P =======
+    async function findExactPointToPoint(startLat, startLon, bearingDeg, targetMeters) {
+      // We'll vary a multiplier of the geodesic distance (factor * targetMeters) then route via ORS.
+      // We want the routed result ~== targetMeters, within TOLERANCE_M.
+
+      // Helper to measure route for a given factor
+      const measure = async (factor) => {
+        const meters = targetMeters * factor;
+        const [dLat, dLon] = destPoint(startLat, startLon, meters, bearingDeg);
+        const gj = await orsRoute([startLon, startLat], [dLon, dLat]);
+        const dist = geojsonMeters(gj);
+        LOG(`factor=${factor.toFixed(5)} → routed=${(dist/1000).toFixed(3)} km`);
+        return { factor, dist, gj };
+      };
+
+      // Initial bounds for the factor (how far to aim geodesically)
+      let low  = await measure(0.25); // 25% of target as crow-flies, often too short
+      let high = await measure(2.00); // 200% as crow-flies, almost always overshoots
+
+      // If either bound is already within tolerance, return it
+      if (Math.abs(low.dist  - targetMeters) <= TOLERANCE_M) return low.gj;
+      if (Math.abs(high.dist - targetMeters) <= TOLERANCE_M) return high.gj;
+
+      // Expand bounds if needed (guardrails)
+      let expands = 0;
+      while (!((low.dist <= targetMeters && high.dist >= targetMeters) ||
+               (low.dist >= targetMeters && high.dist <= targetMeters))) {
+        if (++expands > 6) break; // avoid runaway
+        if (high.dist < targetMeters) {
+          high = await measure(high.factor * 1.6);
+        } else if (low.dist > targetMeters) {
+          low = await measure(low.factor * 0.5);
+        }
+      }
+
+      // Binary search
+      let best = Math.abs(low.dist - targetMeters) < Math.abs(high.dist - targetMeters) ? low : high;
+      for (let i = 0; i < MAX_ITERS; i++) {
+        const midFactor = (low.factor + high.factor) / 2;
+        const mid = await measure(midFactor);
+
+        // Track best
+        if (Math.abs(mid.dist - targetMeters) < Math.abs(best.dist - targetMeters)) best = mid;
+
+        // Done?
+        if (Math.abs(mid.dist - targetMeters) <= TOLERANCE_M) return mid.gj;
+
+        // Narrow bracket
+        const targetBetweenLowAndMid = (low.dist <= targetMeters && mid.dist >= targetMeters) ||
+                                       (low.dist >= targetMeters && mid.dist <= targetMeters);
+        if (targetBetweenLowAndMid) {
+          high = mid;
+        } else {
+          low = mid;
+        }
+      }
+      // Return the closest we saw
+      LOG("Binary search finished; using closest match.");
+      return best.gj;
+    }
+
+    // ======= UI / DRAW =======
+    let routeLayer = null;
+    function drawRoute(geojson) {
+      if (routeLayer) { map.removeLayer(routeLayer); routeLayer = null; }
+      routeLayer = L.geoJSON(geojson).addTo(map);
+      try { map.fitBounds(routeLayer.getBounds(), { padding: [20,20] }); } catch (e) {}
+    }
+
+    async function generateExactRoute() {
+      try {
+        setStatus("Routing… (this can take a few seconds)", "muted");
+        const meters  = parseInt(document.getElementById("distance").value, 10);
+        const bearing = parseInt(document.getElementById("direction").value, 10);
+        const c = map.getCenter();
+        const startLat = c.lat, startLon = c.lng;
+
+        LOG("Target:", meters, "m | Bearing:", bearing, "° | Start:", startLat, startLon);
+
+        const gj = await findExactPointToPoint(startLat, startLon, bearing, meters);
+        drawRoute(gj);
+
+        const km = geojsonMeters(gj) / 1000;
+        setStatus(`Route distance: ${km.toFixed(3)} km (target ${(meters/1000).toFixed(3)} km)`, "ok");
+        alert(`Route distance: ${km.toFixed(3)} km`);
+      } catch (err) {
+        console.error(err);
+        setStatus(`Error: ${err.message}`, "error");
+        alert(`Routing error: ${err.message}\n\n• Check your ORS API key\n• Use HTTPS (GitHub Pages/Replit)\n• Try another direction if roads are sparse`);
+      }
+    }
+
+    document.getElementById("goBtn").addEventListener("click", generateExactRoute);
+  </script>
+</body>
+</html>
